@@ -1,5 +1,6 @@
 """Code tokenizer using Python's built-in tokenize library."""
 
+import functools
 import tokenize
 from io import BytesIO
 from typing import Iterator, List
@@ -8,6 +9,7 @@ from typing import Iterator, List
 class CodeTokenizer:
     """Tokenize Python source code, stripping comments, docstrings, and whitespace."""
 
+    @functools.lru_cache(maxsize=4096)
     def tokenize(self, code: str) -> List[str]:
         """Return a clean sequence of meaningful code tokens.
 
