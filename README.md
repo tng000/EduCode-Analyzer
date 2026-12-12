@@ -17,3 +17,6 @@ A code similarity detection tool designed for educational datasets. Identifies p
 
 ## Sprint #4
 - [Demo](https://github.com/user-attachments/assets/862793cc-4c77-4fc8-bff2-c7ebe1b84429)
+
+## Sprint #5
+- [Demo](https://github.com/user-attachments/assets/a79cb5db-e16a-434a-b568-d19512b42ca2)
