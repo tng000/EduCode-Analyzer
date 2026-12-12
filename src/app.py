@@ -1,7 +1,8 @@
 import dataclasses
+import io
 import tempfile
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional, Tuple
 
 import pandas as pd
 import streamlit as st
@@ -14,6 +15,7 @@ from educode.ast_normalizer import normalize_code
 from educode.ast_parser import ASTParser
 from educode.ingestion import IngestionService
 from educode.models import Submission
+from educode.utils import compute_metrics, filter_template_code, handle_self_matches
 
 ALGORITHM_TOKEN = "Token Baseline"
 ALGORITHM_AST = "AST Structural"
@@ -204,21 +206,39 @@ def main() -> None:
                     df = pd.DataFrame(rows)
                     st.dataframe(df, width="stretch")
 
-
             if len(service.accepted) >= 2:
                 st.subheader("Plagiarism Detection Results")
                 top_k = st.slider("Top-K suspicious pairs", 2, 20, 10)
 
+                # Task #18: Sensitivity slider for review_required threshold
+                st.sidebar.header("Sensitivity")
+                threshold = st.sidebar.slider(
+                    "Review threshold",
+                    min_value=0.0,
+                    max_value=1.0,
+                    value=0.5,
+                    step=0.05,
+                    help="Minimum similarity score to flag as suspicious. "
+                         "Pairs below this threshold will be filtered out.",
+                )
+
                 student_code: Dict[str, str] = {}
                 student_submissions: Dict[str, List[str]] = {}
+                cleaned_submissions: List[Submission] = []
                 for sub in service.accepted:
-                    student_code[sub.student_id] = sub.code
+                    # Task #20: Filter template code
+                    clean_code = filter_template_code(
+                        sub.code, service.assignment.permitted_templates
+                    )
+                    student_code[sub.student_id] = clean_code
                     student_submissions.setdefault(
                         sub.student_id, []
                     ).append(sub.submission_id)
+                    cleaned_sub = dataclasses.replace(sub, code=clean_code)
+                    cleaned_submissions.append(cleaned_sub)
 
                 result = compute_pairwise_jaccard_with_evidence(
-                    service.accepted, top_k=top_k
+                    cleaned_submissions, top_k=top_k
                 )
                 suspicious_pairs = [
                     (p[0], p[1], p[2]) for p in result
@@ -229,6 +249,10 @@ def main() -> None:
                     (p[0], p[1]): p[3] for p in result
                 }
 
+                # Task #20: Handle self-matches
+                suspicious_pairs = handle_self_matches(
+                    suspicious_pairs, student_submissions
+                )
 
                 normalized_sims: Dict[tuple, float] = {}
                 for a, b, _ in suspicious_pairs:
@@ -250,7 +274,65 @@ def main() -> None:
                     reverse=True,
                 )
 
-                if suspicious_pairs:
+                # Task #18: Filter by threshold
+                filtered_pairs = [
+                    (a, b, s) for a, b, s in suspicious_pairs if s >= threshold
+                ]
+
+                # Task #18: Calculate metrics
+                total_pairs = len(suspicious_pairs)
+                metrics = compute_metrics(filtered_pairs, threshold, total_pairs)
+
+                # Task #19: CSV Export
+                csv_buffer = io.StringIO()
+                if filtered_pairs:
+                    export_df = pd.DataFrame([
+                        {
+                            "Student A": a,
+                            "Student B": b,
+                            "Token Similarity": round(s, 4),
+                            "AST Similarity (norm)": round(
+                                normalized_sims.get((a, b), 0.0), 4
+                            ),
+                        }
+                        for a, b, s in filtered_pairs
+                    ])
+                    export_df.to_csv(csv_buffer, index=False)
+                csv_buffer.seek(0)
+
+                st.download_button(
+                    label="Download filtered results as CSV",
+                    data=csv_buffer.getvalue(),
+                    file_name="plagiarism_report.csv",
+                    mime="text/csv",
+                    disabled=len(filtered_pairs) == 0,
+                )
+
+                # Task #18: Display metrics
+                st.subheader("Evaluation Metrics")
+                mc1, mc2, mc3, mc4 = st.columns(4)
+                mc1.metric("Total Pairs", total_pairs)
+                mc2.metric("Flagged (>= threshold)", metrics["flagged_pairs"])
+                mc3.metric("Unflagged (< threshold)", metrics["unflagged_pairs"])
+                mc4.metric("Mean Similarity", f"{metrics['mean_similarity']:.4f}")
+
+                # Score distribution
+                dist = metrics["score_distribution"]
+                st.caption(
+                    f"Score distribution: "
+                    f"0.0-0.2: {dist['0.0-0.2']} | "
+                    f"0.2-0.4: {dist['0.2-0.4']} | "
+                    f"0.4-0.6: {dist['0.4-0.6']} | "
+                    f"0.6-0.8: {dist['0.6-0.8']} | "
+                    f"0.8-1.0: {dist['0.8-1.0']}"
+                )
+                st.caption(
+                    f"Median: {metrics['median_similarity']:.4f} | "
+                    f"Min: {metrics['min_similarity']:.4f} | "
+                    f"Max: {metrics['max_similarity']:.4f}"
+                )
+
+                if filtered_pairs:
                     df = pd.DataFrame([
                         {
                             "Student A": a,
@@ -260,7 +342,7 @@ def main() -> None:
                                 normalized_sims.get((a, b), 0.0) * 100
                             ),
                         }
-                        for a, b, s in suspicious_pairs
+                        for a, b, s in filtered_pairs
                     ])
                     st.dataframe(
                         df,
@@ -282,7 +364,7 @@ def main() -> None:
                     )
 
                     high_sim = [
-                        p for p in suspicious_pairs if p[2] >= 0.8
+                        p for p in filtered_pairs if p[2] >= 0.8
                     ]
                     if high_sim:
                         st.warning(
@@ -306,7 +388,7 @@ def main() -> None:
                     critical_flags = []
                     warning_flags = []
                     for student_a, student_b, token_sim in (
-                        suspicious_pairs
+                        filtered_pairs
                     ):
                         norm_sim = normalized_sims.get(
                             (student_a, student_b), 0.0
@@ -369,7 +451,7 @@ def main() -> None:
                     pair_labels = [
                         f"#{i+1} {a} vs {b} "
                         f"(AST norm: {normalized_sims.get((a, b), 0.0):.0%})"
-                        for i, (a, b, s) in enumerate(suspicious_pairs)
+                        for i, (a, b, s) in enumerate(filtered_pairs)
                     ]
                     selected_label = st.radio(
                         "Select a pair to view diff",
@@ -381,7 +463,7 @@ def main() -> None:
                     if selected_label != "(none)":
                         sel_idx = pair_labels.index(selected_label)
                         student_a, student_b, token_sim = (
-                            suspicious_pairs[sel_idx]
+                            filtered_pairs[sel_idx]
                         )
                         code_a = student_code.get(student_a, "")
                         code_b = student_code.get(student_b, "")
